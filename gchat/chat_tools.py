@@ -22,7 +22,9 @@ from core.gcs_attachment_storage import gcs_files_enabled
 from core.server import server
 from core.utils import TransientNetworkError, UserInputError, handle_http_errors
 from gchat.chat_helpers import (
+    _card_titles,
     _execute_chat_request,
+    _extract_card_lines,
     _extract_rich_links,
     _format_search_message_ids,
     _format_space_members,
@@ -232,11 +234,17 @@ async def get_messages(
             people_service, sender_obj, user_google_email
         )
         create_time = msg.get("createTime", "Unknown Time")
-        text_content = msg.get("text", "No text content")
+        text_content = msg.get("text")
+        card_lines = _extract_card_lines(msg)
         msg_name = msg.get("name", "")
 
         output.append(f"[{create_time}] {sender}:")
-        output.append(f"  {text_content}")
+        if text_content is not None or not card_lines:
+            output.append(
+                f"  {text_content if text_content is not None else 'No text content'}"
+            )
+        for line in card_lines:
+            output.append(f"  [card] {line}")
         rich_links = _extract_rich_links(msg)
         for url in rich_links:
             output.append(f"  [linked: {url}]")
@@ -541,7 +549,12 @@ async def search_messages(
     # Client-side text filtering (text: operator is not supported by the API)
     if query:
         query_lower = query.lower()
-        messages = [m for m in messages if query_lower in (m.get("text") or "").lower()]
+        messages = [
+            m
+            for m in messages
+            if query_lower in (m.get("text") or "").lower()
+            or query_lower in " ".join(_extract_card_lines(m)).lower()
+        ]
 
     if not messages:
         suffix = (
@@ -581,6 +594,9 @@ async def search_messages(
         )
         create_time = msg.get("createTime", "Unknown Time")
         text_content = msg.get("text", "No text content")
+        card_titles = _card_titles(msg)
+        if "text" not in msg and card_titles:
+            text_content = ""
         space_name = space_names.get(msg.get("_space", {}).get("name"), "Unknown Space")
 
         # Truncate long messages
@@ -594,7 +610,8 @@ async def search_messages(
             f" [attachment: {a.get('contentName', 'unnamed')} ({a.get('contentType', 'unknown type')})]"
             for a in attachments
         )
-        summary = f"[{create_time}] {sender} in '{space_name}': {text_content}{links_suffix}{att_suffix}"
+        card_suffix = "".join(f" [card: {title}]" for title in card_titles)
+        summary = f"[{create_time}] {sender} in '{space_name}': {text_content}{card_suffix}{links_suffix}{att_suffix}"
         output.append(
             f"- {' '.join(summary.split())}\n  {_format_search_message_ids(msg)}"
         )

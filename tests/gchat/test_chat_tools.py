@@ -49,6 +49,87 @@ def _make_attachment(
     return att
 
 
+def _make_card_message(msg_name="spaces/S/messages/C"):
+    """Build an app message whose content lives only in cardsV2, like a Cloud Monitoring alert."""
+    return {
+        "name": msg_name,
+        "createTime": "2025-01-01T00:00:00Z",
+        "sender": {"name": "users/app", "displayName": "Alert Bot", "type": "BOT"},
+        "cardsV2": [
+            {
+                "cardId": "Disk usage alert",
+                "card": {
+                    "sections": [
+                        {
+                            "widgets": [
+                                {
+                                    "decoratedText": {
+                                        "text": "<b>Disk usage alert</b>",
+                                        "bottomLabel": "Log match condition with labels {host=web-1} fired.",
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "widgets": [
+                                {"textParagraph": {"text": "<b>Incident Labels</b>"}},
+                                {
+                                    "columns": {
+                                        "columnItems": [
+                                            {
+                                                "widgets": [
+                                                    {
+                                                        "textParagraph": {
+                                                            "text": "project_id"
+                                                        }
+                                                    },
+                                                    {"textParagraph": {"text": "zone"}},
+                                                ]
+                                            },
+                                            {
+                                                "widgets": [
+                                                    {
+                                                        "textParagraph": {
+                                                            "text": "demo-project"
+                                                        }
+                                                    },
+                                                    {
+                                                        "textParagraph": {
+                                                            "text": "asia-a"
+                                                        }
+                                                    },
+                                                ]
+                                            },
+                                        ]
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "widgets": [
+                                {
+                                    "buttonList": {
+                                        "buttons": [
+                                            {
+                                                "text": "View",
+                                                "onClick": {
+                                                    "openLink": {
+                                                        "url": "https://example.com/incident"
+                                                    }
+                                                },
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                    ]
+                },
+            }
+        ],
+    }
+
+
 def _unwrap(tool):
     """Unwrap a FunctionTool + decorator chain to the original async function."""
     fn = getattr(tool, "fn", tool)
@@ -385,6 +466,58 @@ async def test_get_messages_resolves_senders_sequentially(monkeypatch):
     assert state["max"] == 1
 
 
+@pytest.mark.asyncio
+@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
+async def test_get_messages_shows_card_content(mock_resolve):
+    """App messages with only cardsV2 should show the card's title, body, labels and links."""
+    mock_resolve.return_value = "Alert Bot"
+
+    chat_service = Mock()
+    chat_service.spaces().get().execute.return_value = {"displayName": "Alerts"}
+    chat_service.spaces().messages().list().execute.return_value = {
+        "messages": [_make_card_message()]
+    }
+
+    result = await _unwrap(get_messages)(
+        chat_service=chat_service,
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        space_id="spaces/S",
+    )
+
+    assert "No text content" not in result
+    assert "  [card] Disk usage alert\n" in result
+    assert "  [card] Log match condition with labels {host=web-1} fired." in result
+    assert "  [card] Incident Labels" in result
+    assert "  [card] project_id: demo-project" in result
+    assert "  [card] zone: asia-a" in result
+    assert "  [card] View (https://example.com/incident)" in result
+
+
+@pytest.mark.asyncio
+@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
+async def test_get_messages_without_text_or_cards_says_no_text_content(mock_resolve):
+    """A message with neither text nor cards still reports that it has no text."""
+    mock_resolve.return_value = "Test User"
+
+    msg = _make_message()
+    del msg["text"]
+
+    chat_service = Mock()
+    chat_service.spaces().get().execute.return_value = {"displayName": "Test Space"}
+    chat_service.spaces().messages().list().execute.return_value = {"messages": [msg]}
+
+    result = await _unwrap(get_messages)(
+        chat_service=chat_service,
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        space_id="spaces/S",
+    )
+
+    assert "  No text content" in result
+    assert "[card]" not in result
+
+
 # ---------------------------------------------------------------------------
 # search_messages: attachment indicator
 # ---------------------------------------------------------------------------
@@ -417,6 +550,32 @@ async def test_search_messages_shows_attachment_indicator(mock_resolve):
     )
 
     assert "[attachment: report.pdf (application/pdf)]" in result
+
+
+@pytest.mark.asyncio
+@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
+async def test_search_messages_matches_and_shows_card_messages(mock_resolve):
+    """search_messages should match a query against card text and show the card title."""
+    mock_resolve.return_value = "Alert Bot"
+
+    chat_service = Mock()
+    chat_service.spaces().list().execute.return_value = {
+        "spaces": [{"name": "spaces/S", "displayName": "Alerts"}]
+    }
+    chat_service.spaces().messages().list().execute.return_value = {
+        "messages": [_make_card_message(), _make_message(text="unrelated")]
+    }
+
+    result = await _unwrap(search_messages)(
+        chat_service=chat_service,
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        query="web-1",
+    )
+
+    assert "Found 1 messages" in result
+    assert "[card: Disk usage alert]" in result
+    assert "No text content" not in result
 
 
 @pytest.mark.asyncio

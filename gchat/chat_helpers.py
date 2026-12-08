@@ -6,6 +6,7 @@ resolution for Chat senders and spaces via the People API.
 """
 
 import asyncio
+import html
 import logging
 import re
 import ssl
@@ -31,6 +32,7 @@ _MAX_CONSECUTIVE_MEMBER_LOOKUP_FAILURES = 2
 _SCOPE_ERROR_REASON = "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
 _SEARCH_MESSAGES_RETRY_BASE_DELAY_SECONDS = 1
 _MESSAGE_NAME_PATTERN = re.compile(r"spaces/([^/]+)/messages/([^/]+)")
+_CARD_HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 
 
 def _cache_key(cache_owner: Optional[str], user_id: str) -> Optional[Tuple[str, str]]:
@@ -399,6 +401,78 @@ def _extract_rich_links(msg: dict) -> List[str]:
             if uri and uri not in text:
                 urls.append(uri)
     return urls
+
+
+def _card_text(value: Optional[str]) -> str:
+    """Card text fields use a small HTML subset; reduce them to plain text."""
+    text = html.unescape(_CARD_HTML_TAG_PATTERN.sub("", value or ""))
+    return " ".join(text.split())
+
+
+def _card_widget_lines(widget: dict) -> List[str]:
+    if "textParagraph" in widget:
+        text = _card_text(widget["textParagraph"].get("text"))
+        return [text] if text else []
+    if "decoratedText" in widget:
+        decorated = widget["decoratedText"]
+        parts = (
+            _card_text(decorated.get(key))
+            for key in ("topLabel", "text", "bottomLabel")
+        )
+        return [part for part in parts if part]
+    if "columns" in widget:
+        columns = [
+            [" ".join(_card_widget_lines(child)) for child in item.get("widgets", [])]
+            for item in widget["columns"].get("columnItems", [])
+        ]
+        # Two equal-length columns are a label/value table (e.g. Cloud
+        # Monitoring "Incident Labels"), so pair the cells row by row.
+        if len(columns) == 2 and len(columns[0]) == len(columns[1]):
+            return [
+                f"{label}: {value}" for label, value in zip(*columns) if label or value
+            ]
+        return [cell for column in columns for cell in column if cell]
+    if "buttonList" in widget:
+        lines = []
+        for button in widget["buttonList"].get("buttons", []):
+            label = _card_text(button.get("text"))
+            url = button.get("onClick", {}).get("openLink", {}).get("url", "")
+            if label and url:
+                lines.append(f"{label} ({url})")
+            elif label or url:
+                lines.append(label or url)
+        return lines
+    return []
+
+
+def _extract_card_lines(msg: dict) -> List[str]:
+    """Extract readable lines from cardsV2 (app messages such as Cloud Monitoring
+    alerts have no text field; their content lives only in the cards)."""
+    lines = []
+    for entry in msg.get("cardsV2", []):
+        card = entry.get("card", {})
+        header = card.get("header", {})
+        for key in ("title", "subtitle"):
+            text = _card_text(header.get(key))
+            if text:
+                lines.append(text)
+        for section in card.get("sections", []):
+            section_header = _card_text(section.get("header"))
+            if section_header:
+                lines.append(section_header)
+            for widget in section.get("widgets", []):
+                lines.extend(_card_widget_lines(widget))
+    return lines
+
+
+def _card_titles(msg: dict) -> List[str]:
+    titles = []
+    for entry in msg.get("cardsV2", []):
+        title = _card_text(entry.get("card", {}).get("header", {}).get("title"))
+        title = title or _card_text(entry.get("cardId"))
+        if title:
+            titles.append(title)
+    return titles
 
 
 def _format_search_message_ids(message: dict) -> str:
